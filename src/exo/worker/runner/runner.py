@@ -33,11 +33,10 @@ from exo.shared.types.worker.runners import (
     RunnerWarmingUp,
 )
 from exo.utils.channels import ClosedResourceError, MpReceiver, MpSender
-from exo.worker.engines.mlx.generator.generate import mlx_generate, warmup_inference
-from exo.worker.engines.mlx.utils_mlx import (
-    initialize_mlx,
-    mlx_force_oom,
-)
+
+# Platform-aware imports
+from exo.worker.runner.runner_imports import generate_fn, warmup_inference, initialize_fn, force_oom_fn
+
 from exo.worker.runner.bootstrap import logger
 
 
@@ -62,7 +61,7 @@ def main(
 
         model = None
         tokenizer = None
-        sampler = None
+        sampler_or_device = None
 
         current_status: RunnerStatus = RunnerWaitingForModel()
         logger.info("runner waiting for model")
@@ -89,7 +88,7 @@ def main(
                             )
                         )
 
-                        model, tokenizer, sampler = initialize_mlx(bound_instance)
+                        model, tokenizer, sampler_or_device = initialize_fn(bound_instance)
 
                         current_status = RunnerLoaded()
                         logger.info("runner loaded")
@@ -101,7 +100,7 @@ def main(
                     case StartWarmup() if isinstance(current_status, RunnerLoaded):
                         assert model
                         assert tokenizer
-                        assert sampler
+                        assert sampler_or_device is not None
                         current_status = RunnerWarmingUp()
                         logger.info("runner warming up")
                         event_sender.send(
@@ -114,8 +113,7 @@ def main(
                         toks = warmup_inference(
                             model=model,
                             tokenizer=tokenizer,
-                            sampler=sampler,
-                            # kv_prefix_cache=kv_prefix_cache,  # supply for warmup-time prefix caching
+                            sampler=sampler_or_device,  # For MLX it's sampler, for PyTorch it's device
                         )
                         logger.info(f"warmed up by generating {toks} tokens")
                         logger.info(
@@ -133,7 +131,7 @@ def main(
                     ) if isinstance(current_status, RunnerReady):
                         assert model
                         assert tokenizer
-                        assert sampler
+                        assert sampler_or_device is not None
                         logger.info(f"received chat request: {str(task)[:500]}")
                         current_status = RunnerRunning()
                         logger.info("runner running")
@@ -145,11 +143,11 @@ def main(
                         assert task_params.messages[0].content is not None
                         _check_for_debug_prompts(task_params.messages[0].content)
 
-                        # Generate responses using the actual MLX generation
-                        for response in mlx_generate(
+                        # Generate responses using the platform-specific generation
+                        for response in generate_fn(
                             model=model,
                             tokenizer=tokenizer,
-                            sampler=sampler,
+                            sampler=sampler_or_device,  # For MLX it's sampler, for PyTorch it's device
                             task=task_params,
                         ):
                             match response:
@@ -167,8 +165,6 @@ def main(
                                                 ),
                                             )
                                         )
-                                    # case TokenizedResponse():
-                                    # TODO: something here ig
 
                         current_status = RunnerReady()
                         logger.info("runner ready")
@@ -236,6 +232,6 @@ def _check_for_debug_prompts(
         logger.info("raising exception")
         raise Exception("Artificial runner exception - for testing purposes only.")
     if EXO_RUNNER_MUST_OOM in prompt:
-        mlx_force_oom()
+        force_oom_fn()
     if EXO_RUNNER_MUST_TIMEOUT in prompt:
         time.sleep(100)
